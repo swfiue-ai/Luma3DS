@@ -74,3 +74,8 @@ bool    Sleep__Status(void)
     }
     return false;
 }
+
+bool    Sleep__IsSleeping(void)
+{
+    return g_isSleeping;
+}

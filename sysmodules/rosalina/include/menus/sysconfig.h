@@ -34,6 +34,7 @@ extern bool isConnectionForced;
 
 void SysConfigMenu_UpdateStatus(bool control);
 void SysConfigMenu_RestoreSettings(void);
+void SysConfigMenu_PollVolumeSlider(void);
 Result SysConfigMenu_ApplyAudioRouting(void);
 
 void SysConfigMenu_SetLedMasterBrightnessOverride(void);

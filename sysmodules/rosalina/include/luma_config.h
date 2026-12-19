@@ -79,6 +79,12 @@ static inline bool PctOverride_IsActive(u8 v)       { return PctOverride_IsEnabl
 static inline u8 PctOverride_SetEnabled(u8 v, bool enabled) { return enabled ? (v & ~0x80) : (v | 0x80); }
 static inline u8 PctOverride_SetPercentage(u8 v, u8 pct)    { return (v & 0x80) | (pct > 100 ? 100 : pct); }
 
+// Volume slider override only: "follow the physical slider" mode. The override stays active (so that
+// the stereo balance can be applied) but the volume tracks the physical slider position.
+#define PCT_OVERRIDE_FOLLOW     101
+static inline bool PctOverride_IsFollow(u8 v)        { return PctOverride_IsEnabled(v) && PctOverride_GetPercentage(v) == PCT_OVERRIDE_FOLLOW; }
+static inline u8 PctOverride_SetFollow(u8 v)         { return (v & 0x80) | PCT_OVERRIDE_FOLLOW; }
+
 // Stored at the end of the MCU free register area (not checksummed), see arm9 CfgDataMcu. Changes are
 // written back immediately to the MCU (thus persisted across reboots) by LumaConfig_SaveMcuConfig.
 typedef struct LumaMcuConfig

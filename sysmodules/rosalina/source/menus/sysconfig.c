@@ -33,6 +33,7 @@
 #include "utils.h"
 #include "ifile.h"
 #include "luminance.h"
+#include "sleep.h"
 
 static Menu audioRoutingMenu = {
     "Audio routing menu",
@@ -102,7 +103,7 @@ static void SysConfigMenu_DrawOverrideStatus(u8 override)
     bool enabled = PctOverride_IsEnabled(override);
     Draw_DrawString(SYSCONFIG_COL(0), SYSCONFIG_ROW(2), COLOR_WHITE, "Override status:    ");
     Draw_DrawString(SYSCONFIG_COL(20), SYSCONFIG_ROW(2), enabled ? COLOR_GREEN : COLOR_RED, enabled ? "ENABLED " : "DISABLED");
-    Draw_DrawFormattedString(SYSCONFIG_COL(28), SYSCONFIG_ROW(2), COLOR_WHITE, "  (%s)    ", PctOverride_HasValue(override) ? "set" : "not set");
+    Draw_DrawFormattedString(SYSCONFIG_COL(28), SYSCONFIG_ROW(2), COLOR_WHITE, "  (%s)    ", PctOverride_IsFollow(override) ? "slider" : (PctOverride_HasValue(override) ? "set" : "not set"));
 }
 
 void SysConfigMenu_SetLedMasterBrightnessOverride(void)
@@ -611,7 +612,8 @@ static s8 SysConfigMenu_AttenuateVolume(s8 volume, s8 balancePct)
     return (s8)CLAMP(v, -127, 48);
 }
 
-static Result SysConfigMenu_ApplyVolumeOverride(void)
+// followPct: physical slider position (0-100), only used when the override is in "follow slider" mode
+static Result SysConfigMenu_ApplyVolumeOverrideEx(u8 followPct)
 {
     // This feature repurposes the functionality used for the camera shutter sound.
     // As such, it interferes with it:
@@ -624,7 +626,8 @@ static Result SysConfigMenu_ApplyVolumeOverride(void)
 
     u8 override = lumaMcuConfig.volumeSliderOverride;
     s8 balancePct = lumaMcuConfig.volumeSliderOverrideStereoBalance;
-    bool active = PctOverride_IsActive(override);
+    bool follow = PctOverride_IsFollow(override);
+    bool active = PctOverride_IsActive(override) || follow;
 
     u8 i2s1Mux;
     u8 i2s2Mux;
@@ -651,7 +654,8 @@ static Result SysConfigMenu_ApplyVolumeOverride(void)
     s8 i2s2Volume;
     if (active)
     {
-        s8 volume = SysConfigMenu_ConvertSliderPercentageToVolume(PctOverride_GetPercentage(override));
+        u8 pct = follow ? (followPct > 100 ? 100 : followPct) : PctOverride_GetPercentage(override);
+        s8 volume = SysConfigMenu_ConvertSliderPercentageToVolume(pct);
 
         // Stereo balance can only be applied to I2S1
         i2s1VolumeL = balancePct > 0 ? SysConfigMenu_AttenuateVolume(volume, balancePct) : volume;
@@ -679,13 +683,91 @@ static Result SysConfigMenu_ApplyVolumeOverride(void)
     return res;
 }
 
+static inline u8 SysConfigMenu_SliderLevelToPercentage(u8 sliderLevel)
+{
+    if (sliderLevel > 63)
+        sliderLevel = 63;
+    return (100 * sliderLevel + 31) / 63; // round to nearest integer
+}
+
+static u8 SysConfigMenu_SampleVolumeSliderPercentage(void)
+{
+    // Precondition: mcu::HWC session open
+    // Register 0x09: volume slider position (or override set by TWL), as sent to the codec, calibrated to 0-63
+    u8 sliderLevel = 63;
+    MCUHWC_ReadRegister(0x09, &sliderLevel, 1);
+    return SysConfigMenu_SliderLevelToPercentage(sliderLevel);
+}
+
+static u8 SysConfigMenu_SampleVolumeSliderPercentageStandalone(void)
+{
+    // Same as above, but opens (or refcounts) mcu::HWC itself. Falls back to hid if that fails.
+    u8 sliderLevel = 63;
+    if (isServiceUsable("mcu::HWC") && R_SUCCEEDED(mcuHwcInit()))
+    {
+        MCUHWC_ReadRegister(0x09, &sliderLevel, 1);
+        mcuHwcExit();
+    }
+    else if (isHidInitialized)
+        HIDUSER_GetSoundVolume(&sliderLevel);
+
+    return SysConfigMenu_SliderLevelToPercentage(sliderLevel);
+}
+
+// Last slider level (0-63, from hid) applied by the background poller, 0xFF = force reapply
+static u8 lastPolledSliderLevel = 0xFF;
+
+static Result SysConfigMenu_ApplyVolumeOverride(void)
+{
+    u8 followPct = 100;
+    if (PctOverride_IsFollow(lumaMcuConfig.volumeSliderOverride))
+        followPct = SysConfigMenu_SampleVolumeSliderPercentageStandalone();
+
+    lastPolledSliderLevel = 0xFF;
+    return SysConfigMenu_ApplyVolumeOverrideEx(followPct);
+}
+
+void SysConfigMenu_PollVolumeSlider(void)
+{
+    // Called from the menu thread main loop (every ~50ms) when the Rosalina menu is closed.
+    // In "follow slider" mode, reapply the override (volume + stereo balance) whenever the
+    // physical slider moves. This also re-arms the override after the camera shutter sound
+    // has disabled it (just nudge the slider).
+    static u32 tick = 0;
+
+    if (!PctOverride_IsFollow(lumaMcuConfig.volumeSliderOverride))
+    {
+        lastPolledSliderLevel = 0xFF;
+        return;
+    }
+
+    if (++tick % 3 != 0) // ~150ms
+        return;
+
+    if (Sleep__IsSleeping() || !isHidInitialized || !isServiceUsable("cdc:CHK"))
+        return;
+
+    u8 sliderLevel = 0;
+    if (R_FAILED(HIDUSER_GetSoundVolume(&sliderLevel)))
+        return;
+    if (sliderLevel > 63)
+        sliderLevel = 63;
+
+    if (sliderLevel == lastPolledSliderLevel)
+        return;
+
+    if (R_SUCCEEDED(SysConfigMenu_ApplyVolumeOverrideEx(SysConfigMenu_SliderLevelToPercentage(sliderLevel))))
+        lastPolledSliderLevel = sliderLevel;
+}
+
 void SysConfigMenu_RestoreSettings(void)
 {
     // Called on shell open (including on system init). Only apply what is actually overridden,
     // to avoid interfering with the system's own state
     if (isServiceUsable("cdc:CHK"))
     {
-        if (PctOverride_IsActive(lumaMcuConfig.volumeSliderOverride))
+        u8 volOverride = lumaMcuConfig.volumeSliderOverride;
+        if (PctOverride_IsActive(volOverride) || PctOverride_IsFollow(volOverride))
             SysConfigMenu_ApplyVolumeOverride();
 
         if (LumaConfig_GetAudioRouting() != AUDIO_ROUTING_AUTO)
@@ -701,15 +783,6 @@ void SysConfigMenu_RestoreSettings(void)
         SysConfigMenu_ApplyLedMasterBrightnessOverride();
 }
 
-static u8 SysConfigMenu_SampleVolumeSliderPercentage(void)
-{
-    // Precondition: mcu::HWC session open
-    // Register 0x09: volume slider position (or override set by TWL), as sent to the codec, calibrated to 0-63
-    u8 sliderLevel = 63;
-    MCUHWC_ReadRegister(0x09, &sliderLevel, 1);
-    return (100 * sliderLevel + 31) / 63; // round to nearest integer
-}
-
 void SysConfigMenu_AdjustVolume(void)
 {
     Draw_Lock();
@@ -719,6 +792,7 @@ void SysConfigMenu_AdjustVolume(void)
 
     u32 pos = 0;
     Result res = 0;
+    u8 lastFollowPct = 0xFF;
 
     // Keep the mcu::HWC session open while this window is open (the helpers' init/exit then only update the refcount)
     bool mcuHwcOpened = R_SUCCEEDED(mcuHwcInit());
@@ -727,11 +801,23 @@ void SysConfigMenu_AdjustVolume(void)
     {
         u8 override = lumaMcuConfig.volumeSliderOverride;
         s8 balancePct = lumaMcuConfig.volumeSliderOverrideStereoBalance;
-        u8 curPct = PctOverride_HasValue(override) ? PctOverride_GetPercentage(override) : SysConfigMenu_SampleVolumeSliderPercentage();
+        bool follow = PctOverride_IsFollow(override);
+        u8 sliderPct = SysConfigMenu_SampleVolumeSliderPercentage();
+        u8 curPct = (!follow && PctOverride_HasValue(override)) ? PctOverride_GetPercentage(override) : sliderPct;
 
-        char volumeStr[16];
+        // Live-update the volume when following the slider
+        if (follow && curPct != lastFollowPct)
+        {
+            res = SysConfigMenu_ApplyVolumeOverrideEx(curPct);
+            lastFollowPct = curPct;
+        }
+
+        char volumeStr[24];
         char balanceStr[16];
-        sprintf(volumeStr, "%u%%", curPct);
+        if (follow)
+            sprintf(volumeStr, "%u%% (slider)", curPct);
+        else
+            sprintf(volumeStr, "%u%%", curPct);
         if (balancePct < 0)
             sprintf(balanceStr, "L %d%%", -balancePct);
         else if (balancePct > 0)
@@ -742,13 +828,14 @@ void SysConfigMenu_AdjustVolume(void)
         Draw_Lock();
         Draw_DrawString(10, 10, COLOR_TITLE, "System configuration menu");
         SysConfigMenu_DrawOverrideStatus(override);
-        Draw_DrawFormattedString(SYSCONFIG_COL(0), SYSCONFIG_ROW(3), COLOR_WHITE, "   Override value:  %-10s    ", volumeStr);
-        Draw_DrawFormattedString(SYSCONFIG_COL(0), SYSCONFIG_ROW(4), COLOR_WHITE, "   Stereo balance:  %-10s    ", balanceStr);
-        for (u32 i = 0; i < 2; i++)
+        Draw_DrawFormattedString(SYSCONFIG_COL(0), SYSCONFIG_ROW(3), COLOR_WHITE, "   Volume source:   %-14s", follow ? "slider" : "fixed value");
+        Draw_DrawFormattedString(SYSCONFIG_COL(0), SYSCONFIG_ROW(4), COLOR_WHITE, "   Override value:  %-14s", volumeStr);
+        Draw_DrawFormattedString(SYSCONFIG_COL(0), SYSCONFIG_ROW(5), COLOR_WHITE, "   Stereo balance:  %-14s", balanceStr);
+        for (u32 i = 0; i < 3; i++)
             Draw_DrawString(SYSCONFIG_COL(0), SYSCONFIG_ROW(3 + i), COLOR_TITLE, i == pos ? ">" : " ");
-        Draw_DrawString(SYSCONFIG_COL(0), SYSCONFIG_ROW(6), COLOR_WHITE,
+        Draw_DrawString(SYSCONFIG_COL(0), SYSCONFIG_ROW(7), COLOR_WHITE,
             "Press Up/Down to select value.\n"
-            "Press Right/Left to +/- by 1 point.\n"
+            "Press Right/Left to change or +/- by 1 point.\n"
             "Hold R to adjust by 10 points.\n\n"
             "Press A to toggle override.\n"
             "Press X to clear or refresh volume.\n"
@@ -756,9 +843,9 @@ void SysConfigMenu_AdjustVolume(void)
             "Press B to go back.\n"
         );
         if (R_FAILED(res))
-            Draw_DrawFormattedString(SYSCONFIG_COL(0), SYSCONFIG_ROW(15), COLOR_RED, "Failed: 0x%08lX", res);
+            Draw_DrawFormattedString(SYSCONFIG_COL(0), SYSCONFIG_ROW(16), COLOR_RED, "Failed: 0x%08lX", res);
         else
-            Draw_DrawString(SYSCONFIG_COL(0), SYSCONFIG_ROW(15), COLOR_WHITE, "                  ");
+            Draw_DrawString(SYSCONFIG_COL(0), SYSCONFIG_ROW(16), COLOR_WHITE, "                  ");
         Draw_FlushFramebuffer();
         Draw_Unlock();
 
@@ -771,23 +858,27 @@ void SysConfigMenu_AdjustVolume(void)
 
         override = lumaMcuConfig.volumeSliderOverride;
         balancePct = lumaMcuConfig.volumeSliderOverrideStereoBalance;
+        follow = PctOverride_IsFollow(override);
         if (pressed != 0)
-            curPct = PctOverride_HasValue(override) ? PctOverride_GetPercentage(override) : SysConfigMenu_SampleVolumeSliderPercentage();
+        {
+            sliderPct = SysConfigMenu_SampleVolumeSliderPercentage();
+            curPct = (!follow && PctOverride_HasValue(override)) ? PctOverride_GetPercentage(override) : sliderPct;
+        }
 
         if (pressed & KEY_A)
         {
             override = PctOverride_SetEnabled(override, !PctOverride_IsEnabled(override));
 
-            // Ensure proper value is set when enabling
-            if (PctOverride_IsEnabled(override))
+            // Ensure proper value is set when enabling (keep "follow slider" mode if selected)
+            if (PctOverride_IsEnabled(override) && !PctOverride_IsFollow(override))
                 override = PctOverride_SetPercentage(override, curPct);
 
             apply = true;
         }
         else if (pressed & KEY_UP)
-            pos = (2 + pos - 1) % 2;
+            pos = (3 + pos - 1) % 3;
         else if (pressed & KEY_DOWN)
-            pos = (pos + 1) % 2;
+            pos = (pos + 1) % 3;
         else if (pressed & KEY_Y)
         {
             balancePct = 0;
@@ -796,7 +887,12 @@ void SysConfigMenu_AdjustVolume(void)
         else if (pressed & KEY_X)
         {
             // Unset the volume override, or refresh it if enabled
-            override = PctOverride_IsEnabled(override) ? PctOverride_SetPercentage(override, SysConfigMenu_SampleVolumeSliderPercentage()) : PCT_OVERRIDE_UNSET;
+            if (follow)
+                ; // just reapply
+            else if (PctOverride_IsEnabled(override))
+                override = PctOverride_SetPercentage(override, sliderPct);
+            else
+                override = PCT_OVERRIDE_UNSET;
             apply = true;
         }
         else
@@ -812,7 +908,15 @@ void SysConfigMenu_AdjustVolume(void)
             if (delta != 0)
             {
                 if (pos == 0)
-                    override = PctOverride_SetPercentage(override, (u8)CLAMP((s32)curPct + delta, 0, 100));
+                {
+                    // Toggle volume source. Selecting "slider" also enables the override.
+                    if (follow)
+                        override = PctOverride_SetPercentage(override, sliderPct);
+                    else
+                        override = PctOverride_SetEnabled(PctOverride_SetFollow(override), true);
+                }
+                else if (pos == 1)
+                    override = PctOverride_SetPercentage(override, (u8)CLAMP((s32)curPct + delta, 0, 100)); // leaves "follow" mode
                 else
                     balancePct = (s8)CLAMP((s32)balancePct + delta, -100, 100);
 
@@ -825,7 +929,9 @@ void SysConfigMenu_AdjustVolume(void)
             bool changed = override != lumaMcuConfig.volumeSliderOverride || balancePct != lumaMcuConfig.volumeSliderOverrideStereoBalance;
             lumaMcuConfig.volumeSliderOverride = override;
             lumaMcuConfig.volumeSliderOverrideStereoBalance = balancePct;
-            res = SysConfigMenu_ApplyVolumeOverride();
+            res = SysConfigMenu_ApplyVolumeOverrideEx(sliderPct);
+            lastFollowPct = PctOverride_IsFollow(override) ? sliderPct : 0xFF;
+            lastPolledSliderLevel = 0xFF;
             if (changed)
                 LumaConfig_SaveMcuConfig();
         }
