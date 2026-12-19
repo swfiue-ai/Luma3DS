@@ -11,11 +11,15 @@ jobs:
     steps:
       - name: Install tools
         run: |
-          apt-get update && apt-get install -y python3 python3-pip git unzip curl jq
+          apt-get update && apt-get install -y python3 python3-pip git unzip curl
           pip3 install --break-system-packages git+https://github.com/TuxSH/firmtool.git || pip3 install git+https://github.com/TuxSH/firmtool.git
           if ! command -v makerom >/dev/null; then
-            url=$(curl -s https://api.github.com/repos/3DSGuy/Project_CTR/releases/latest | jq -r '.assets[].browser_download_url' | grep -i makerom | grep -i ubuntu | head -n1)
-            curl -sSfL "$url" -o makerom.zip && unzip -o makerom.zip -d /usr/local/bin && chmod +x /usr/local/bin/makerom
+            # Prebuilt makerom needs a newer glibc than this container, so build it from source
+            apt-get install -y build-essential
+            git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git /tmp/Project_CTR
+            make -C /tmp/Project_CTR/makerom deps -j"$(nproc)"
+            make -C /tmp/Project_CTR/makerom -j"$(nproc)"
+            install -m 755 /tmp/Project_CTR/makerom/bin/makerom /usr/local/bin/makerom
           fi
           makerom -version || true
 
